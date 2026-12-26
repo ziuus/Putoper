@@ -1,192 +1,132 @@
 #!/usr/bin/env python3
-"""
-Build Script for Auto Typer (Native Version)
-Creates distributable packages relying on system dependencies.
-"""
-
+"""Build native Linux distributions; never install or launch the app."""
+import argparse
 import os
-import sys
+from pathlib import Path
+import platform
 import shutil
 import subprocess
-import platform
-from pathlib import Path
+import sys
+import tempfile
+import zipapp
+import zipfile
+
 
 class AutoTyperBuilder:
     def __init__(self):
-        self.project_dir = Path(__file__).parent
-        self.dist_dir = self.project_dir / "dist"
-        self.build_dir = self.project_dir / "build"
-        self.installer_dir = self.project_dir / "installers"
-        self.version = "1.0.0"
-        
+        self.project_dir = Path(__file__).resolve().parent
+        self.dist_dir = self.project_dir / 'dist'
+        self.build_dir = self.project_dir / 'build'
+        self.installer_dir = self.project_dir / 'installers'
+        self.version = '1.0.0'
+        self.app = self.dist_dir / 'AutoTyper'
+
     def clean(self):
-        """Clean previous builds"""
-        print("🧹 Cleaning previous builds...")
-        for dir_path in [self.dist_dir, self.build_dir, self.installer_dir]:
-            if dir_path.exists():
-                shutil.rmtree(dir_path)
-        print("✅ Clean complete")
+        for path in [self.dist_dir, self.build_dir, self.installer_dir]:
+            if path.exists():
+                shutil.rmtree(path)
 
     def create_zipapp(self):
-        """Create single-file executable using zipapp"""
-        print("� Creating Single-File Application...")
-        
         self.dist_dir.mkdir(exist_ok=True)
-        target = self.dist_dir / "AutoTyper"
-        
-        # Prepare a temporary directory with files to bundle
-        bundle_dir = self.build_dir / "bundle"
-        if bundle_dir.exists():
-            shutil.rmtree(bundle_dir)
-        bundle_dir.mkdir(parents=True)
-        
-        # Copy source files
-        shutil.copy2(self.project_dir / "auto_typing_gtk.py", bundle_dir / "auto_typing_gtk.py")
-        shutil.copy2(self.project_dir / "x11_input.py", bundle_dir / "x11_input.py")
-        shutil.copy2(self.project_dir / "__main__.py", bundle_dir / "__main__.py")
-        
-        # Create zipapp
-        try:
-            subprocess.run([
-                sys.executable, "-m", "zipapp",
-                str(bundle_dir),
-                "-o", str(target),
-                "-p", "/usr/bin/env python3",
-                "-c"
-            ], check=True)
-            
-            os.chmod(target, 0o755)
-            print("✅ Created dist/AutoTyper")
-            return True
-        except subprocess.CalledProcessError as e:
-            print(f"❌ Failed to create zipapp: {e}")
-            return False
+        self.build_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='bundle-', dir=self.build_dir) as bundle, tempfile.TemporaryDirectory(prefix='.zipapp-', dir=self.dist_dir) as stage:
+            for name in ['auto_typing_gtk.py', 'x11_input.py', '__main__.py']:
+                shutil.copy2(self.project_dir / name, Path(bundle) / name)
+            target = Path(stage) / self.app.name
+            zipapp.create_archive(bundle, target, interpreter='/usr/bin/env python3', compressed=True)
+            target.chmod(0o755)
+            os.replace(target, self.app)
+        print(f'Created {self.app}')
 
     def create_native_deb(self):
-        """Create Debian package for Linux (installing the zipapp)"""
-        print("🐧 Creating Native Linux .deb package...")
-        
-        # Ensure zipapp exists
-        if not (self.dist_dir / "AutoTyper").exists():
-            if not self.create_zipapp():
-                return False
-        
-        # Create package structure
-        pkg_dir = self.build_dir / "auto-typer-deb"
-        debian_dir = pkg_dir / "DEBIAN"
-        usr_dir = pkg_dir / "usr"
-        bin_dir = usr_dir / "bin"
-        apps_dir = usr_dir / "share" / "applications"
-        
-        for dir_path in [debian_dir, bin_dir, apps_dir]:
-            dir_path.mkdir(parents=True, exist_ok=True)
-            
-        # Copy ZipApp to /usr/bin/auto-typer
-        shutil.copy2(self.dist_dir / "AutoTyper", bin_dir / "auto-typer")
-        os.chmod(bin_dir / "auto-typer", 0o755)
-        
-        # Create control file
-        control_content = f'''Package: auto-typer
+        if platform.system() != 'Linux':
+            raise RuntimeError('Debian package building is supported on Linux only')
+        if not shutil.which('dpkg-deb'):
+            raise RuntimeError('dpkg-deb is required for a .deb build; use the portable command for the standalone archive')
+        self.installer_dir.mkdir(exist_ok=True)
+        self.build_dir.mkdir(exist_ok=True)
+        filename = f'auto-typer_{self.version}_all.deb'
+        with tempfile.TemporaryDirectory(prefix='deb-', dir=self.build_dir) as stage, tempfile.TemporaryDirectory(prefix='.deb-', dir=self.installer_dir) as output:
+            pkg_dir = Path(stage) / 'package'
+            debian_dir = pkg_dir / 'DEBIAN'
+            bin_dir = pkg_dir / 'usr/bin'
+            apps_dir = pkg_dir / 'usr/share/applications'
+            for path in [debian_dir, bin_dir, apps_dir]:
+                path.mkdir(parents=True, exist_ok=True, mode=0o755)
+            # Package contents must be usable even when the builder has a restrictive umask.
+            for directory in [pkg_dir, debian_dir, pkg_dir / 'usr', bin_dir, pkg_dir / 'usr/share', apps_dir]:
+                directory.chmod(0o755)
+            shutil.copy2(self.app, bin_dir / 'auto-typer')
+            (bin_dir / 'auto-typer').chmod(0o755)
+            (debian_dir / 'control').write_text(f'''Package: auto-typer
 Version: {self.version}
 Section: utils
 Priority: optional
 Architecture: all
 Depends: python3, python3-gi, gir1.2-gtk-3.0, libx11-6, libxtst6
 Maintainer: Auto Typer Team <team@autotyper.com>
-Description: Modern Text Automation Tool (Native)
- A cross-platform application for automated text typing
- using native system libraries (GTK3 + X11).
-'''
-        
-        with open(debian_dir / "control", "w") as f:
-            f.write(control_content)
-            
-        # Create desktop file
-        desktop_content = '''[Desktop Entry]
+Description: Linux native text automation tool
+ Uses native GTK3 and X11/XTest system libraries.
+''', encoding='utf-8')
+            (apps_dir / 'auto-typer.desktop').write_text('''[Desktop Entry]
 Name=Auto Typer
-Comment=Modern Text Automation Tool
+Comment=Native text automation tool
 Exec=auto-typer
 Icon=input-keyboard
 Terminal=false
 Type=Application
 Categories=Utility;
 StartupWMClass=AutoTyper
-'''
-        
-        with open(apps_dir / "auto-typer.desktop", "w") as f:
-            f.write(desktop_content)
-            
-        # Build package
-        self.installer_dir.mkdir(exist_ok=True)
-        deb_file = self.installer_dir / f"auto-typer_{self.version}_all.deb"
-        
-        try:
-            subprocess.run([
-                "dpkg-deb", "--build", str(pkg_dir), str(deb_file)
-            ], check=True)
-            print("✅ Native Linux .deb package created successfully")
-            return True
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            print("❌ dpkg-deb not found. Please install dpkg-dev to create .deb packages")
-            return False
+''', encoding='utf-8')
+            (debian_dir / 'control').chmod(0o644)
+            (apps_dir / 'auto-typer.desktop').chmod(0o644)
+            target = Path(output) / filename
+            subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(pkg_dir), str(target)], check=True)
+            os.replace(target, self.installer_dir / filename)
+        print(f'Created {self.installer_dir / filename}')
 
     def create_portable_zip(self):
-        """Create standard zip of the single executable"""
-        print("📦 Creating portable zip...")
-        
-        # Ensure zipapp exists
-        if not (self.dist_dir / "AutoTyper").exists():
-           self.create_zipapp()
-        
-        target_zip = self.installer_dir / f"AutoTyper-Linux-Portable.zip"
-        
-        # We just zip the single file
-        with subprocess.Popen(["zip", "-j", str(target_zip), str(self.dist_dir / "AutoTyper")], stdout=subprocess.PIPE) as p:
-            p.wait()
-            
-        print("✅ Portable zip created")
-        
-    def build_all(self):
-        """Build all packages"""
-        print("🚀 Starting Auto Typer Native Build...")
-        
-        self.clean()
-        
-        self.create_zipapp()
-        
-        if platform.system() == "Linux":
-            self.create_native_deb()
-            
-        # Also just copy the main app to installers/ for easy access
         self.installer_dir.mkdir(exist_ok=True)
-        shutil.copy2(self.dist_dir / "AutoTyper", self.installer_dir / "AutoTyper")
-        
-        print("\n" + "="*50)
-        print("🎉 Build Summary:")
-        print("="*50)
-        
-        if self.installer_dir.exists():
-            for file in self.installer_dir.iterdir():
-                print(f"✅ {file.name}")
-        
-        return True
+        filename = 'AutoTyper-Linux-Portable.zip'
+        with tempfile.TemporaryDirectory(prefix='.portable-', dir=self.installer_dir) as stage:
+            target = Path(stage) / filename
+            with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.write(self.app, arcname='AutoTyper')
+            copy = Path(stage) / 'AutoTyper'
+            shutil.copy2(self.app, copy)
+            os.replace(target, self.installer_dir / filename)
+            os.replace(copy, self.installer_dir / 'AutoTyper')
+        print(f'Created {self.installer_dir / filename} and standalone executable')
 
-def main():
-    """Main entry point"""
+    def build_all(self):
+        self.clean()
+        self.create_zipapp()
+        self.create_native_deb()
+        self.create_portable_zip()
+        print('Build complete: standalone executable, portable ZIP and Debian package.')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', nargs='?', choices=['all', 'clean', 'deb', 'portable'], default='all')
+    args = parser.parse_args(argv)
     builder = AutoTyperBuilder()
-    
-    if len(sys.argv) > 1:
-        command = sys.argv[1]
-        if command == "clean":
+    try:
+        if args.command == 'all':
+            builder.build_all()
+        elif args.command == 'clean':
             builder.clean()
-        elif command == "deb":
+        elif args.command == 'deb':
+            builder.create_zipapp()
             builder.create_native_deb()
-        elif command == "portable":
-            builder.create_portable_source_archive()
-        else:
-            print("Usage: python build.py [clean|deb|portable]")
-    else:
-        builder.build_all()
+        elif args.command == 'portable':
+            builder.create_zipapp()
+            builder.create_portable_zip()
+    except (OSError, RuntimeError, subprocess.CalledProcessError, zipapp.ZipAppError) as exc:
+        print(f'Build failed: {exc}', file=sys.stderr)
+        return 1
+    return 0
 
-if __name__ == "__main__":
-    main()
+
+if __name__ == '__main__':
+    sys.exit(main())
